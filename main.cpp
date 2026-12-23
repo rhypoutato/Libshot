@@ -21,6 +21,10 @@
 // Exact mangled symbol names from libnba2k20_clean_opt.so
 static const char* kShotReleasedSym =
     "_Z29JumpshotFeedback_ShotReleasedPK8AI_ACTORff23MVS_SHOT_RELEASE_TIMING10string_crc";
+static const char* kGetShotTimingSym =
+    "_Z24MVS_GetShotReleaseTimingPK12AI_NBA_ACTOR";
+static const char* kIsCtrlLocalSym =
+    "_Z26Lockstep_IsControllerLocali";
 static const char* kSetShotTimingSym =
     "_Z24PlayerData_SetShotTimingP10PLAYERDATA15SIG_SHOT_TIMING";
 static const char* kSetShotContestedSym =
@@ -29,28 +33,25 @@ static const char* kSetShotReleaseSym =
     "_Z25PlayerData_SetShotReleaseP10PLAYERDATA16SIG_SHOT_RELEASE";
 
 using ShotReleased_t     = void (*)(const void* actor, float shotPct, float distCm, int timing, uint32_t crc);
+using GetShotTiming_t    = int  (*)(const void* actor);
+using IsCtrlLocal_t      = int  (*)(int controllerId);
 using SetShotTiming_t    = void (*)(void* playerData, int timingEnum);
 using SetShotContested_t = void (*)(void* playerData, int contestEnum);
 using SetShotRelease_t   = void (*)(void* playerData, int releaseEnum);
 
 static ShotReleased_t     g_origShotReleased     = nullptr;
+static GetShotTiming_t    g_fnGetShotTiming      = nullptr;
+static IsCtrlLocal_t      g_fnIsCtrlLocal        = nullptr;
 static SetShotTiming_t    g_origSetShotTiming    = nullptr;
 static SetShotContested_t g_origSetShotContested = nullptr;
 static SetShotRelease_t   g_origSetShotRelease   = nullptr;
 
-// Toggle true if you ever want to see raw diagnostic counters on screen
-static constexpr bool kShowDebugText = false;
-
 static bool g_imguiInitialized = false;
 
-// Latest real game enums captured from PlayerData_SetShot* hooks
-static volatile int    g_lastTimingEnum   = -1;
-static volatile int    g_lastContestEnum  = -1;
-static volatile int    g_lastReleaseEnum  = -1;
-static volatile double g_lastTimingTime   = -10.0;
-static volatile double g_lastContestTime  = -10.0;
+static volatile int g_lastTimingEnum  = -1;
+static volatile int g_lastContestEnum = -1;
+static volatile int g_lastReleaseEnum = -1;
 
-// Pending shot data written by game thread, consumed safely on render thread
 struct PendingShot {
     char timing[32];
     char coverage[32];
@@ -75,41 +76,47 @@ static void MapTiming(int timing, const char*& labelOut, int& tierOut) {
         case 4:  labelOut = "SLIGHTLY LATE";  tierOut = 1; break;
         case 5:  labelOut = "VERY LATE";      tierOut = 2; break;
         case 6:  labelOut = "LATE";           tierOut = 1; break;
-        default: labelOut = "EXCELLENT";      tierOut = 0; break;
+        default: labelOut = "RELEASE";        tierOut = 0; break;
     }
 }
 
-// Coverage labels (4-tier):
-//   Green  (0): WIDE OPEN, OPEN
-//   Yellow (1): CONTESTED
-//   Red    (2): HEAVILY CONTESTED
 static void MapCoverageFromEnum(int contestEnum, const char*& labelOut, int& tierOut) {
     switch (contestEnum) {
         case 0:  labelOut = "WIDE OPEN";         tierOut = 0; break;
         case 1:  labelOut = "OPEN";              tierOut = 0; break;
         case 2:  labelOut = "CONTESTED";         tierOut = 1; break;
         case 3:  labelOut = "HEAVILY CONTESTED"; tierOut = 2; break;
-        default: labelOut = "WIDE OPEN";         tierOut = 0; break;
+        default: labelOut = "OPEN";              tierOut = 0; break;
     }
 }
 
-// Distance-compensated fallback using the game's grade table slope when no contest enum fired
-// (so a wide-open half-court heave isn't falsely labeled heavily contested).
-static void MapCoverageFromShotPctAndDist(float shotPct, float distCm, const char*& labelOut, int& tierOut) {
-    float distFt = distCm / 30.48f;
-    // Normalize relative to distance: expected wide-open probability drops as distance rises
-    float openRef = 0.55f - (distFt - 10.0f) * 0.011f;
-    if (openRef < 0.16f) openRef = 0.16f;
-    if (openRef > 0.60f) openRef = 0.60f;
-    float ratio = (openRef > 0.01f) ? (shotPct / openRef) : 1.0f;
+// Accurate distance-aware coverage estimate using the game's actual 13-pair grade table:
+//   at  6 ft (182.88 cm): low=0.10 .. high=0.95
+//   at 22 ft (670.56 cm): low=0.08 .. high=0.47
+// For deep shots (> 22 ft, including half-court heaves), we lower the expected open baseline
+// smoothly so a wide-open heave is NOT falsely labeled HEAVILY CONTESTED.
+static void MapCoverageFromGradeTable(float shotPct, float distCm, const char*& labelOut, int& tierOut) {
+    float t = (distCm - 182.88f) / 487.68f;
+    if (t < 0.0f) t = 0.0f;
 
-    if (ratio >= 0.85f) {
+    float expectedOpen;
+    if (t <= 1.0f) {
+        expectedOpen = 0.90f - 0.43f * t;           // 0.90 at 6 ft -> 0.47 at 22 ft
+    } else {
+        // Beyond 22 ft, open make % decays steeply (e.g. ~0.35 at 26 ft, ~0.08 at 45 ft)
+        float extraFt = (distCm / 30.48f) - 22.0f;
+        expectedOpen = 0.47f - extraFt * 0.017f;
+        if (expectedOpen < 0.06f) expectedOpen = 0.06f;
+    }
+
+    float ratio = shotPct / expectedOpen;
+    if (ratio >= 0.80f) {
         labelOut = "WIDE OPEN";
         tierOut  = 0;
-    } else if (ratio >= 0.65f) {
+    } else if (ratio >= 0.58f) {
         labelOut = "OPEN";
         tierOut  = 0;
-    } else if (ratio >= 0.42f) {
+    } else if (ratio >= 0.36f) {
         labelOut = "CONTESTED";
         tierOut  = 1;
     } else {
@@ -128,53 +135,73 @@ static void FormatDistanceFeetInches(float distCm, char* buf, size_t bufSize) {
 
 static void hooked_SetShotTiming(void* playerData, int timingEnum) {
     g_lastTimingEnum = timingEnum;
-    LOGI("SetShotTiming: %d", timingEnum);
     if (g_origSetShotTiming) g_origSetShotTiming(playerData, timingEnum);
 }
 
 static void hooked_SetShotContested(void* playerData, int contestEnum) {
     g_lastContestEnum = contestEnum;
-    LOGI("SetShotContested: %d", contestEnum);
     if (g_origSetShotContested) g_origSetShotContested(playerData, contestEnum);
 }
 
 static void hooked_SetShotRelease(void* playerData, int releaseEnum) {
     g_lastReleaseEnum = releaseEnum;
-    LOGI("SetShotRelease: %d", releaseEnum);
     if (g_origSetShotRelease) g_origSetShotRelease(playerData, releaseEnum);
+}
+
+static bool IsLocalUserActor(const void* actor) {
+    if (!actor) return false;
+    const uint8_t* ctrlInfo = *reinterpret_cast<const uint8_t* const*>(
+        reinterpret_cast<const uint8_t*>(actor) + 0x28
+    );
+    if (!ctrlInfo) return false;
+    const int controllerId = *reinterpret_cast<const int*>(ctrlInfo);
+    const int nonLocalFlag = *reinterpret_cast<const int*>(ctrlInfo + 0x8);
+    if (controllerId == -1 || nonLocalFlag != 0) return false;
+    if (g_fnIsCtrlLocal && !g_fnIsCtrlLocal(controllerId)) return false;
+    return true;
 }
 
 static void hooked_JumpshotFeedback_ShotReleased(
     const void* actor, float shotPct, float distCm, int timing, uint32_t crc
 ) {
+    // Skip opponent / CPU shots (only show feedback for your own controlled player)
+    if (!IsLocalUserActor(actor)) {
+        if (g_origShotReleased) {
+            g_origShotReleased(actor, shotPct, distCm, timing, crc);
+        }
+        return;
+    }
+
+    // Try direct call to MVS_GetShotReleaseTiming(actor) if timing arg is 0
+    int liveTiming = timing;
+    if (liveTiming == 0 && g_fnGetShotTiming && actor) {
+        liveTiming = g_fnGetShotTiming(actor);
+    }
+    if (liveTiming == 0 && g_lastTimingEnum > 0) {
+        liveTiming = g_lastTimingEnum;
+    }
+    if (liveTiming == 0 && g_lastReleaseEnum > 0) {
+        liveTiming = g_lastReleaseEnum;
+    }
+
     const char* timingLabel   = nullptr;
     const char* coverageLabel = nullptr;
     int timingTier   = 0;
     int coverageTier = 0;
 
-    // Prefer non-zero timing from ShotReleased; fallback to PlayerData_SetShotTiming enum
-    int effectiveTiming = (timing != 0) ? timing : g_lastTimingEnum;
-    if (effectiveTiming > 0) {
-        MapTiming(effectiveTiming, timingLabel, timingTier);
-    } else if (g_lastReleaseEnum > 0) {
-        MapTiming(g_lastReleaseEnum, timingLabel, timingTier);
-    } else {
-        timingLabel = "RELEASE";
-        timingTier  = 0;
-    }
+    MapTiming(liveTiming, timingLabel, timingTier);
 
-    // Prefer PlayerData_SetShotContested enum if captured; otherwise distance-compensated ratio
     if (g_lastContestEnum >= 0) {
         MapCoverageFromEnum(g_lastContestEnum, coverageLabel, coverageTier);
     } else {
-        MapCoverageFromShotPctAndDist(shotPct, distCm, coverageLabel, coverageTier);
+        MapCoverageFromGradeTable(shotPct, distCm, coverageLabel, coverageTier);
     }
 
     char distBuf[24];
     FormatDistanceFeetInches(distCm, distBuf, sizeof(distBuf));
 
-    LOGI("ShotReleased: t=%d (lastT=%d lastR=%d) pct=%.3f dist=%.1fcm (%s) lastC=%d crc=0x%08x",
-         timing, g_lastTimingEnum, g_lastReleaseEnum, shotPct, distCm, distBuf, g_lastContestEnum, crc);
+    LOGI("Shot: argT=%d liveT=%d (%s) pct=%.3f dist=%.1fcm (%s) lastC=%d crc=0x%08x",
+         timing, liveTiming, timingLabel, shotPct, distCm, distBuf, g_lastContestEnum, crc);
 
     pthread_mutex_lock(&g_pendingMutex);
     std::strncpy(g_pendingShot.timing,   timingLabel,   sizeof(g_pendingShot.timing) - 1);
@@ -259,13 +286,6 @@ static EGLBoolean hooked_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
 
         ShotFeedback_Draw();
 
-        if (kShowDebugText) {
-            ImDrawList* dl = ImGui::GetForegroundDrawList();
-            char buf[128];
-            std::snprintf(buf, sizeof(buf), "T:%d R:%d C:%d", g_lastTimingEnum, g_lastReleaseEnum, g_lastContestEnum);
-            dl->AddText(ImGui::GetFont(), 16.0f, ImVec2(14, 14), IM_COL32(0, 255, 160, 255), buf);
-        }
-
         ImGui::Render();
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
     }
@@ -288,6 +308,28 @@ static int PatchLibrary(dl_phdr_info* info, size_t, void* self) {
     const ElfW(Addr) base = info->dlpi_addr;
     if (reinterpret_cast<void*>(base) == self || !info->dlpi_name ||
         std::strncmp(info->dlpi_name, "/data/", 6) != 0) return 0;
+
+    // Resolve MVS_GetShotReleaseTiming once from the game library
+    if (!g_fnGetShotTiming || !g_fnIsCtrlLocal) {
+        void* h = dlopen(info->dlpi_name, RTLD_NOLOAD);
+        if (h) {
+            if (!g_fnGetShotTiming) {
+                void* sym = dlsym(h, kGetShotTimingSym);
+                if (sym) {
+                    g_fnGetShotTiming = reinterpret_cast<GetShotTiming_t>(sym);
+                    LOGI("resolved MVS_GetShotReleaseTiming in %s", info->dlpi_name);
+                }
+            }
+            if (!g_fnIsCtrlLocal) {
+                void* sym = dlsym(h, kIsCtrlLocalSym);
+                if (sym) {
+                    g_fnIsCtrlLocal = reinterpret_cast<IsCtrlLocal_t>(sym);
+                    LOGI("resolved Lockstep_IsControllerLocal in %s", info->dlpi_name);
+                }
+            }
+            dlclose(h);
+        }
+    }
 
     const ElfW(Dyn)* dyn = nullptr;
     for (int i = 0; i < info->dlpi_phnum; ++i)

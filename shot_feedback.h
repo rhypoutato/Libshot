@@ -4,33 +4,32 @@
 #include <algorithm>
 #include <cctype>
 #include <cfloat>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
 
 // ABI-compatible with the original libshot(3).so ShotFeedbackState (128 bytes)
 struct ShotFeedbackState {
-    char   result[48];  // e.g. "EXCELLENT RELEASE" or "EXCELLENT"
-    char   detail[64];  // e.g. "WIDE OPEN  |  26'2\"" or "CONTESTED / MEDIUM  |  26 FT"
-    bool   good;        // true = green highlight
-    double start;       // ImGui::GetTime() when triggered
+    char   result[48];
+    char   detail[64];
+    bool   good;
+    double start;
 };
 
 inline ShotFeedbackState g_shot{};
 
-// Optional extended state for direct 1x3 calls (does not affect g_shot layout)
 struct ShotFeedbackExt {
     char timing[32];
     char coverage[32];
     char distance[24];
-    int  timingTier;    // 0 = green (excellent/perfect), 1 = yellow (slight), 2 = red (early/late/poor)
-    int  coverageTier;  // 0 = green (wide open/open),      1 = yellow (light),  2 = red (heavy/smothered)
+    int  timingTier;    // 0 = green, 1 = yellow, 2 = red
+    int  coverageTier;  // 0 = green, 1 = yellow, 2 = red
     bool useExt;
 };
 
 inline ShotFeedbackExt g_shotExt{};
 
-// Original signature kept intact for drop-in compatibility with main.cpp
 inline void ShotFeedback_Show(const char* result, const char* detail, bool good) {
     if (result) {
         std::strncpy(g_shot.result, result, sizeof(g_shot.result) - 1);
@@ -51,7 +50,6 @@ inline void ShotFeedback_Show(const char* result, const char* detail, bool good)
     g_shotExt.useExt = false;
 }
 
-// Optional helper if you want to feed TIMING, COVERAGE, and DISTANCE directly
 inline void ShotFeedback_Show1x3(
     const char* timing,
     const char* coverage,
@@ -85,13 +83,23 @@ inline std::string TrimUpper(const std::string& in) {
     return out;
 }
 
+inline float EaseOutCubic(float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    float u = 1.0f - t;
+    return 1.0f - u * u * u;
+}
+
+inline float EaseInCubic(float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    return t * t * t;
+}
+
 inline ImU32 WithAlpha(ImU32 rgb, float alpha) {
     int a = static_cast<int>(std::clamp(alpha, 0.0f, 1.0f) * 255.0f);
     return (rgb & 0x00FFFFFFu) | (static_cast<ImU32>(a) << 24);
 }
 
 inline ImU32 TierBorderColor(int tier, float alpha) {
-    // Emerald green / amber / red border palette matching the 1x3 reference
     switch (tier) {
         case 0:  return WithAlpha(IM_COL32(0, 230, 118, 255), alpha);  // #00E676 Emerald Green
         case 1:  return WithAlpha(IM_COL32(250, 215, 60, 255), alpha); // #FAD73C Amber Yellow
@@ -100,26 +108,19 @@ inline ImU32 TierBorderColor(int tier, float alpha) {
 }
 
 inline int InferTimingTier(const std::string& text, bool fallbackGood) {
-    if (text.find("EXCELLENT") != std::string::npos ||
-        text.find("PERFECT") != std::string::npos ||
-        text.find("GOOD") != std::string::npos)
+    if (text.find("EXCELLENT") != std::string::npos || text.find("PERFECT") != std::string::npos)
         return 0;
-    if (text.find("SLIGHTLY") != std::string::npos ||
-        text.find("AVERAGE") != std::string::npos)
-        return 1;
-    if (text.find("EARLY") != std::string::npos ||
-        text.find("LATE") != std::string::npos ||
-        text.find("POOR") != std::string::npos)
+    if (text.find("VERY EARLY") != std::string::npos || text.find("VERY LATE") != std::string::npos)
         return 2;
+    if (text.find("EARLY") != std::string::npos || text.find("LATE") != std::string::npos)
+        return 1;
     return fallbackGood ? 0 : 1;
 }
 
 inline int InferCoverageTier(const std::string& text) {
-    if (text.find("WIDE OPEN") != std::string::npos || text.find("OPEN") != std::string::npos)
-        return 0;
-    if (text.find("LIGHT") != std::string::npos || text.find("LOW") != std::string::npos)
-        return 1;
-    return 2;
+    if (text.find("OPEN") != std::string::npos) return 0;
+    if (text.find("HEAVILY") != std::string::npos || text.find("SMOTHERED") != std::string::npos) return 2;
+    return 1;
 }
 
 inline void ParseFromLegacy(std::string& timingOut, std::string& coverageOut, std::string& distanceOut,
@@ -152,37 +153,59 @@ inline void ParseFromLegacy(std::string& timingOut, std::string& coverageOut, st
 inline void DrawCenteredText(ImDrawList* dl, ImFont* font, float fontSize,
                              const ImVec2& bMin, const ImVec2& bMax, float yCenter,
                              const char* text, ImU32 color) {
-    ImVec2 sz = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, text);
+    // Auto-shrink slightly if a long label like "HEAVILY CONTESTED" is wider than the card
+    const float maxW = (bMax.x - bMin.x) - 12.0f;
+    float useSize = fontSize;
+    ImVec2 sz = font->CalcTextSizeA(useSize, FLT_MAX, 0.0f, text);
+    if (sz.x > maxW && maxW > 10.0f) {
+        useSize *= (maxW / sz.x);
+        sz = font->CalcTextSizeA(useSize, FLT_MAX, 0.0f, text);
+    }
+
     float x = bMin.x + ((bMax.x - bMin.x) - sz.x) * 0.5f;
     float y = yCenter - sz.y * 0.5f;
     float a = ((color >> 24) & 0xFF) / 255.0f;
-    dl->AddText(font, fontSize, ImVec2(x + 1.0f, y + 1.0f), WithAlpha(IM_COL32(0, 0, 0, 255), a * 0.7f), text);
-    dl->AddText(font, fontSize, ImVec2(x, y), color, text);
+    dl->AddText(font, useSize, ImVec2(x + 1.0f, y + 1.0f), WithAlpha(IM_COL32(0, 0, 0, 255), a * 0.7f), text);
+    dl->AddText(font, useSize, ImVec2(x, y), color, text);
 }
 
 } // namespace shot_ui_detail
 
-// Drop-in replacement rendering the sleek 1x3 horizontal top-center strip:
+// Silky 1x3 horizontal shot feedback HUD:
 //   [   TIMING   ] [   COVERAGE   ] [   DISTANCE   ]
 //   [ EXCELLENT  ] [  WIDE OPEN   ] [    26'2"     ]
 inline void ShotFeedback_Draw() {
     if (g_shot.start <= 0.0) return;
 
-    const double elapsed  = ImGui::GetTime() - g_shot.start;
-    const double holdTime = 2.6;
-    const double fadeIn   = 0.12;
-    const double fadeOut  = 0.35;
-    const double total    = fadeIn + holdTime + fadeOut;
+    // Timing constants (easy to tweak anytime!)
+    constexpr double kFadeIn   = 0.18;  // smooth ease-out slide/fade in
+    constexpr double kHoldTime = 1.80;  // snappy readable duration
+    constexpr double kFadeOut  = 0.45;  // smooth ease-in lift/fade out
+    constexpr double kTotal    = kFadeIn + kHoldTime + kFadeOut;
 
-    if (elapsed < 0.0 || elapsed > total) return;
+    const double elapsed = ImGui::GetTime() - g_shot.start;
+    if (elapsed < 0.0 || elapsed > kTotal) return;
 
-    float alpha = 1.0f;
-    if (elapsed < fadeIn) {
-        alpha = static_cast<float>(elapsed / fadeIn);
-    } else if (elapsed > fadeIn + holdTime) {
-        alpha = static_cast<float>(1.0 - (elapsed - fadeIn - holdTime) / fadeOut);
+    float alpha   = 1.0f;
+    float offsetY = 0.0f;
+
+    ImGuiIO& io    = ImGui::GetIO();
+    const float sw = io.DisplaySize.x;
+    const float sh = io.DisplaySize.y;
+    const float scale = std::clamp(sh / 720.0f, 0.75f, 2.2f);
+
+    if (elapsed < kFadeIn) {
+        float e = shot_ui_detail::EaseOutCubic(static_cast<float>(elapsed / kFadeIn));
+        alpha   = e;
+        offsetY = (1.0f - e) * -14.0f * scale; // glides down gently on appear
+    } else if (elapsed > kFadeIn + kHoldTime) {
+        float t = static_cast<float>((elapsed - kFadeIn - kHoldTime) / kFadeOut);
+        float e = shot_ui_detail::EaseInCubic(t);
+        alpha   = 1.0f - e;
+        offsetY = e * -10.0f * scale;          // glides up gently as it fades out
     }
     alpha = std::clamp(alpha, 0.0f, 1.0f);
+    if (alpha <= 0.01f) return;
 
     std::string timing, coverage, distance;
     int timingTier = 0, coverageTier = 0;
@@ -197,21 +220,16 @@ inline void ShotFeedback_Draw() {
         shot_ui_detail::ParseFromLegacy(timing, coverage, distance, timingTier, coverageTier);
     }
 
-    ImGuiIO& io    = ImGui::GetIO();
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     ImFont* font   = ImGui::GetFont();
 
-    const float sw    = io.DisplaySize.x;
-    const float sh    = io.DisplaySize.y;
-    const float scale = std::clamp(sh / 720.0f, 0.75f, 2.2f);
-
-    const float boxW   = 170.0f * scale;
+    const float boxW   = 190.0f * scale;
     const float boxH   = 44.0f * scale;
     const float gap    = 6.0f * scale;
     const float totalW = boxW * 3.0f + gap * 2.0f;
 
     const float startX = (sw - totalW) * 0.5f;
-    const float startY = sh * 0.032f;
+    const float startY = sh * 0.032f + offsetY;
 
     const float labelSize = 11.5f * scale;
     const float valueSize = 15.5f * scale;
@@ -224,7 +242,7 @@ inline void ShotFeedback_Draw() {
         ImU32       border;
     };
 
-    const ImU32 distanceBorder = shot_ui_detail::WithAlpha(IM_COL32(138, 118, 158, 255), alpha); // muted purple/gray
+    const ImU32 distanceBorder = shot_ui_detail::WithAlpha(IM_COL32(138, 118, 158, 255), alpha);
 
     const Card cards[3] = {
         { "TIMING",   timing.c_str(),   shot_ui_detail::TierBorderColor(timingTier, alpha) },
@@ -243,7 +261,7 @@ inline void ShotFeedback_Draw() {
         const ImVec2 bMin(x0, startY);
         const ImVec2 bMax(x0 + boxW, startY + boxH);
 
-        // Subtle drop shadow
+        // Soft drop shadow
         dl->AddRectFilled(
             ImVec2(bMin.x - 1.5f * scale, bMin.y - 1.0f * scale),
             ImVec2(bMax.x + 1.5f * scale, bMax.y + 2.5f * scale),
@@ -251,7 +269,7 @@ inline void ShotFeedback_Draw() {
             rounding + 1.0f * scale
         );
 
-        // Dark translucent body + subtle top sheen
+        // Dark translucent body + top sheen
         dl->AddRectFilled(bMin, bMax, bgCol, rounding);
         dl->AddRectFilled(bMin, ImVec2(bMax.x, bMin.y + boxH * 0.42f), topTint, rounding);
 
@@ -269,7 +287,6 @@ inline void ShotFeedback_Draw() {
             1.2f * scale
         );
 
-        // Centered header label & value
         shot_ui_detail::DrawCenteredText(dl, font, labelSize, bMin, bMax, bMin.y + boxH * 0.30f, cards[i].label, labelCol);
         shot_ui_detail::DrawCenteredText(dl, font, valueSize, bMin, bMax, bMin.y + boxH * 0.69f, cards[i].value, valueCol);
     }
