@@ -21,28 +21,34 @@
 // Exact mangled symbol names from libnba2k20_clean_opt.so
 static const char* kShotReleasedSym =
     "_Z29JumpshotFeedback_ShotReleasedPK8AI_ACTORff23MVS_SHOT_RELEASE_TIMING10string_crc";
-static const char* kEvtShotReleasedSym =
-    "_Z20EVT_UserShotReleasedP12AI_NBA_ACTOR23MVS_SHOT_RELEASE_TIMINGff";
+static const char* kSetShotTimingSym =
+    "_Z24PlayerData_SetShotTimingP10PLAYERDATA15SIG_SHOT_TIMING";
+static const char* kSetShotContestedSym =
+    "_Z27PlayerData_SetShotContestedP10PLAYERDATA18SIG_SHOT_CONTESTED";
+static const char* kSetShotReleaseSym =
+    "_Z25PlayerData_SetShotReleaseP10PLAYERDATA16SIG_SHOT_RELEASE";
 
-using ShotReleased_t = void (*)(const void* actor, float shotPct, float distCm, int timing, uint32_t crc);
-using EvtShotReleased_t = void (*)(void* actor, int timing, float f1, float f2);
+using ShotReleased_t     = void (*)(const void* actor, float shotPct, float distCm, int timing, uint32_t crc);
+using SetShotTiming_t    = void (*)(void* playerData, int timingEnum);
+using SetShotContested_t = void (*)(void* playerData, int contestEnum);
+using SetShotRelease_t   = void (*)(void* playerData, int releaseEnum);
 
-static ShotReleased_t    g_origShotReleased    = nullptr;
-static EvtShotReleased_t g_origEvtShotReleased = nullptr;
+static ShotReleased_t     g_origShotReleased     = nullptr;
+static SetShotTiming_t    g_origSetShotTiming    = nullptr;
+static SetShotContested_t g_origSetShotContested = nullptr;
+static SetShotRelease_t   g_origSetShotRelease   = nullptr;
 
-// Live on-screen diagnostic counters (no logcat needed!)
-static volatile bool g_hookedShotReleased = false;
-static volatile bool g_hookedEvtReleased  = false;
-static volatile int  g_shotCallCount      = 0;
-static volatile int  g_evtCallCount       = 0;
-static volatile int  g_lastTiming         = -1;
-static volatile float g_lastPct           = -1.0f;
-static volatile float g_lastDistCm        = -1.0f;
+// Toggle true if you ever want to see raw diagnostic counters on screen
+static constexpr bool kShowDebugText = false;
 
-static bool g_imguiInitialized    = false;
+static bool g_imguiInitialized = false;
 
-// Set to false once everything is verified working
-static constexpr bool kShowDebugText = true;
+// Latest real game enums captured from PlayerData_SetShot* hooks
+static volatile int    g_lastTimingEnum   = -1;
+static volatile int    g_lastContestEnum  = -1;
+static volatile int    g_lastReleaseEnum  = -1;
+static volatile double g_lastTimingTime   = -10.0;
+static volatile double g_lastContestTime  = -10.0;
 
 // Pending shot data written by game thread, consumed safely on render thread
 struct PendingShot {
@@ -57,32 +63,57 @@ static pthread_mutex_t g_pendingMutex = PTHREAD_MUTEX_INITIALIZER;
 static bool g_hasPendingShot = false;
 static PendingShot g_pendingShot{};
 
-// Maps MVS_SHOT_RELEASE_TIMING to label + border tier (0=green, 1=yellow, 2=red)
+// Timing colors:
+//   Green  (0): EXCELLENT
+//   Yellow (1): SLIGHTLY EARLY, SLIGHTLY LATE, EARLY, LATE
+//   Red    (2): VERY EARLY, VERY LATE
 static void MapTiming(int timing, const char*& labelOut, int& tierOut) {
     switch (timing) {
-        case 0:  labelOut = "RELEASE";        tierOut = 0; break;
         case 1:  labelOut = "VERY EARLY";     tierOut = 2; break;
         case 2:  labelOut = "SLIGHTLY EARLY"; tierOut = 1; break;
         case 3:  labelOut = "EXCELLENT";      tierOut = 0; break;
         case 4:  labelOut = "SLIGHTLY LATE";  tierOut = 1; break;
         case 5:  labelOut = "VERY LATE";      tierOut = 2; break;
         case 6:  labelOut = "LATE";           tierOut = 1; break;
-        default: labelOut = "RELEASE";        tierOut = 1; break;
+        default: labelOut = "EXCELLENT";      tierOut = 0; break;
     }
 }
 
-static void MapCoverage(float shotPct, const char*& labelOut, int& tierOut) {
-    if (shotPct >= 0.45f) {
+// Coverage labels (4-tier):
+//   Green  (0): WIDE OPEN, OPEN
+//   Yellow (1): CONTESTED
+//   Red    (2): HEAVILY CONTESTED
+static void MapCoverageFromEnum(int contestEnum, const char*& labelOut, int& tierOut) {
+    switch (contestEnum) {
+        case 0:  labelOut = "WIDE OPEN";         tierOut = 0; break;
+        case 1:  labelOut = "OPEN";              tierOut = 0; break;
+        case 2:  labelOut = "CONTESTED";         tierOut = 1; break;
+        case 3:  labelOut = "HEAVILY CONTESTED"; tierOut = 2; break;
+        default: labelOut = "WIDE OPEN";         tierOut = 0; break;
+    }
+}
+
+// Distance-compensated fallback using the game's grade table slope when no contest enum fired
+// (so a wide-open half-court heave isn't falsely labeled heavily contested).
+static void MapCoverageFromShotPctAndDist(float shotPct, float distCm, const char*& labelOut, int& tierOut) {
+    float distFt = distCm / 30.48f;
+    // Normalize relative to distance: expected wide-open probability drops as distance rises
+    float openRef = 0.55f - (distFt - 10.0f) * 0.011f;
+    if (openRef < 0.16f) openRef = 0.16f;
+    if (openRef > 0.60f) openRef = 0.60f;
+    float ratio = (openRef > 0.01f) ? (shotPct / openRef) : 1.0f;
+
+    if (ratio >= 0.85f) {
         labelOut = "WIDE OPEN";
         tierOut  = 0;
-    } else if (shotPct >= 0.33f) {
+    } else if (ratio >= 0.65f) {
         labelOut = "OPEN";
         tierOut  = 0;
-    } else if (shotPct >= 0.22f) {
+    } else if (ratio >= 0.42f) {
         labelOut = "CONTESTED";
         tierOut  = 1;
     } else {
-        labelOut = "SMOTHERED";
+        labelOut = "HEAVILY CONTESTED";
         tierOut  = 2;
     }
 }
@@ -95,23 +126,55 @@ static void FormatDistanceFeetInches(float distCm, char* buf, size_t bufSize) {
     std::snprintf(buf, bufSize, "%d'%d\"", feet, inches);
 }
 
-static void QueueShot(int timing, float shotPct, float distCm) {
-    g_lastTiming = timing;
-    g_lastPct    = shotPct;
-    g_lastDistCm = distCm;
+static void hooked_SetShotTiming(void* playerData, int timingEnum) {
+    g_lastTimingEnum = timingEnum;
+    LOGI("SetShotTiming: %d", timingEnum);
+    if (g_origSetShotTiming) g_origSetShotTiming(playerData, timingEnum);
+}
 
-    // Trigger on all captured shots (including T:0) so we can verify exact timing values
+static void hooked_SetShotContested(void* playerData, int contestEnum) {
+    g_lastContestEnum = contestEnum;
+    LOGI("SetShotContested: %d", contestEnum);
+    if (g_origSetShotContested) g_origSetShotContested(playerData, contestEnum);
+}
 
+static void hooked_SetShotRelease(void* playerData, int releaseEnum) {
+    g_lastReleaseEnum = releaseEnum;
+    LOGI("SetShotRelease: %d", releaseEnum);
+    if (g_origSetShotRelease) g_origSetShotRelease(playerData, releaseEnum);
+}
+
+static void hooked_JumpshotFeedback_ShotReleased(
+    const void* actor, float shotPct, float distCm, int timing, uint32_t crc
+) {
     const char* timingLabel   = nullptr;
     const char* coverageLabel = nullptr;
-    int timingTier   = 1;
+    int timingTier   = 0;
     int coverageTier = 0;
 
-    MapTiming(timing, timingLabel, timingTier);
-    MapCoverage(shotPct, coverageLabel, coverageTier);
+    // Prefer non-zero timing from ShotReleased; fallback to PlayerData_SetShotTiming enum
+    int effectiveTiming = (timing != 0) ? timing : g_lastTimingEnum;
+    if (effectiveTiming > 0) {
+        MapTiming(effectiveTiming, timingLabel, timingTier);
+    } else if (g_lastReleaseEnum > 0) {
+        MapTiming(g_lastReleaseEnum, timingLabel, timingTier);
+    } else {
+        timingLabel = "RELEASE";
+        timingTier  = 0;
+    }
+
+    // Prefer PlayerData_SetShotContested enum if captured; otherwise distance-compensated ratio
+    if (g_lastContestEnum >= 0) {
+        MapCoverageFromEnum(g_lastContestEnum, coverageLabel, coverageTier);
+    } else {
+        MapCoverageFromShotPctAndDist(shotPct, distCm, coverageLabel, coverageTier);
+    }
 
     char distBuf[24];
     FormatDistanceFeetInches(distCm, distBuf, sizeof(distBuf));
+
+    LOGI("ShotReleased: t=%d (lastT=%d lastR=%d) pct=%.3f dist=%.1fcm (%s) lastC=%d crc=0x%08x",
+         timing, g_lastTimingEnum, g_lastReleaseEnum, shotPct, distCm, distBuf, g_lastContestEnum, crc);
 
     pthread_mutex_lock(&g_pendingMutex);
     std::strncpy(g_pendingShot.timing,   timingLabel,   sizeof(g_pendingShot.timing) - 1);
@@ -124,28 +187,9 @@ static void QueueShot(int timing, float shotPct, float distCm) {
     g_pendingShot.coverageTier = coverageTier;
     g_hasPendingShot = true;
     pthread_mutex_unlock(&g_pendingMutex);
-}
-
-static void hooked_JumpshotFeedback_ShotReleased(
-    const void* actor, float shotPct, float distCm, int timing, uint32_t crc
-) {
-    g_shotCallCount = g_shotCallCount + 1;
-    LOGI("JumpshotFeedback_ShotReleased: timing=%d pct=%.3f dist=%.1f crc=0x%08x",
-         timing, shotPct, distCm, crc);
-    QueueShot(timing, shotPct, distCm);
 
     if (g_origShotReleased) {
         g_origShotReleased(actor, shotPct, distCm, timing, crc);
-    }
-}
-
-static void hooked_EVT_UserShotReleased(void* actor, int timing, float f1, float f2) {
-    g_evtCallCount = g_evtCallCount + 1;
-    g_lastTiming   = timing;
-    LOGI("EVT_UserShotReleased: timing=%d f1=%.3f f2=%.3f", timing, f1, f2);
-
-    if (g_origEvtShotReleased) {
-        g_origEvtShotReleased(actor, timing, f1, f2);
     }
 }
 
@@ -181,22 +225,6 @@ static void InitImGui(int width, int height) {
     g_imguiInitialized = true;
 }
 
-static void DrawDebugOverlay() {
-    if (!kShowDebugText) return;
-    ImDrawList* dl = ImGui::GetForegroundDrawList();
-    char buf[160];
-    std::snprintf(
-        buf, sizeof(buf),
-        "SHOT:%s(%d) EVT:%s(%d) T:%d P:%.2f D:%.0f",
-        g_hookedShotReleased ? "OK" : "NO", g_shotCallCount,
-        g_hookedEvtReleased  ? "OK" : "NO", g_evtCallCount,
-        g_lastTiming, g_lastPct, g_lastDistCm
-    );
-    const ImVec2 pos(14.0f, 14.0f);
-    dl->AddRectFilled(ImVec2(pos.x - 6, pos.y - 3), ImVec2(pos.x + 560, pos.y + 24), IM_COL32(0, 0, 0, 170), 4.0f);
-    dl->AddText(ImGui::GetFont(), 16.0f, pos, IM_COL32(0, 255, 160, 255), buf);
-}
-
 static EGLBoolean hooked_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
     EGLint w = 0, h = 0;
     eglQuerySurface(dpy, surface, EGL_WIDTH, &w);
@@ -230,7 +258,13 @@ static EGLBoolean hooked_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
         }
 
         ShotFeedback_Draw();
-        DrawDebugOverlay();
+
+        if (kShowDebugText) {
+            ImDrawList* dl = ImGui::GetForegroundDrawList();
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "T:%d R:%d C:%d", g_lastTimingEnum, g_lastReleaseEnum, g_lastContestEnum);
+            dl->AddText(ImGui::GetFont(), 16.0f, ImVec2(14, 14), IM_COL32(0, 255, 160, 255), buf);
+        }
 
         ImGui::Render();
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
@@ -279,25 +313,19 @@ static int PatchLibrary(dl_phdr_info* info, size_t, void* self) {
         void** slot = reinterpret_cast<void**>(base + plt[i].r_offset);
 
         if (std::strcmp(name, "eglSwapBuffers") == 0) {
-            if (PatchGotSlot(slot, reinterpret_cast<void*>(&hooked_eglSwapBuffers), nullptr, page)) {
-                LOGI("hooked eglSwapBuffers in %s", info->dlpi_name);
-            }
+            PatchGotSlot(slot, reinterpret_cast<void*>(&hooked_eglSwapBuffers), nullptr, page);
         } else if (std::strcmp(name, kShotReleasedSym) == 0) {
-            if (PatchGotSlot(slot,
-                             reinterpret_cast<void*>(&hooked_JumpshotFeedback_ShotReleased),
-                             reinterpret_cast<void**>(&g_origShotReleased),
-                             page)) {
-                g_hookedShotReleased = true;
-                LOGI("hooked JumpshotFeedback_ShotReleased in %s", info->dlpi_name);
-            }
-        } else if (std::strcmp(name, kEvtShotReleasedSym) == 0) {
-            if (PatchGotSlot(slot,
-                             reinterpret_cast<void*>(&hooked_EVT_UserShotReleased),
-                             reinterpret_cast<void**>(&g_origEvtShotReleased),
-                             page)) {
-                g_hookedEvtReleased = true;
-                LOGI("hooked EVT_UserShotReleased in %s", info->dlpi_name);
-            }
+            PatchGotSlot(slot, reinterpret_cast<void*>(&hooked_JumpshotFeedback_ShotReleased),
+                         reinterpret_cast<void**>(&g_origShotReleased), page);
+        } else if (std::strcmp(name, kSetShotTimingSym) == 0) {
+            PatchGotSlot(slot, reinterpret_cast<void*>(&hooked_SetShotTiming),
+                         reinterpret_cast<void**>(&g_origSetShotTiming), page);
+        } else if (std::strcmp(name, kSetShotContestedSym) == 0) {
+            PatchGotSlot(slot, reinterpret_cast<void*>(&hooked_SetShotContested),
+                         reinterpret_cast<void**>(&g_origSetShotContested), page);
+        } else if (std::strcmp(name, kSetShotReleaseSym) == 0) {
+            PatchGotSlot(slot, reinterpret_cast<void*>(&hooked_SetShotRelease),
+                         reinterpret_cast<void**>(&g_origSetShotRelease), page);
         }
     }
     return 0;
