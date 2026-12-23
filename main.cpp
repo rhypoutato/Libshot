@@ -7,6 +7,7 @@
 
 #include "imgui.h"
 #include "backends/imgui_impl_opengl3.h"
+#include "hud_font_data.h"
 #include "shot_feedback.h"
 
 #define LOG_TAG "libshot"
@@ -27,20 +28,24 @@ static void InitImGui(int width, int height) {
     io.LogFilename = nullptr;
     io.DisplaySize = ImVec2(static_cast<float>(width), static_cast<float>(height));
 
-    // Optional custom font: drop any bold condensed TTF at /sdcard/Download/hud_font.ttf
-    // (e.g. Barlow Condensed Bold, Rajdhani Bold, or Oswald Bold).
-    // Falls back safely to ImGui's default font if the file isn't present.
-    ImFont* hudFont = nullptr;
-    if (access("/sdcard/Download/hud_font.ttf", R_OK) == 0) {
-        hudFont = io.Fonts->AddFontFromFileTTF("/sdcard/Download/hud_font.ttf", 28.0f);
-        if (hudFont) {
-            io.FontDefault = hudFont;
-            LOGI("Loaded custom font from /sdcard/Download/hud_font.ttf");
-        }
-    }
-    if (!hudFont) {
+    // Load embedded ChakraPetch-Bold.ttf directly from memory (no external file needed)
+    ImFontConfig fontCfg;
+    fontCfg.FontDataOwnedByAtlas = false; // static const array must not be freed by ImGui
+    fontCfg.OversampleH = 2;
+    fontCfg.OversampleV = 2;
+
+    ImFont* hudFont = io.Fonts->AddFontFromMemoryTTF(
+        const_cast<unsigned char*>(g_hudFontData),
+        static_cast<int>(g_hudFontDataSize),
+        28.0f,
+        &fontCfg
+    );
+    if (hudFont) {
+        io.FontDefault = hudFont;
+        LOGI("Loaded embedded ChakraPetch-Bold font");
+    } else {
         io.Fonts->AddFontDefault();
-        LOGI("Using default ImGui font (place hud_font.ttf in Download for custom font)");
+        LOGI("Fallback to default ImGui font");
     }
 
     ImGui::StyleColorsDark();
