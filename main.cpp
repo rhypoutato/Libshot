@@ -40,7 +40,6 @@ static volatile float g_lastPct           = -1.0f;
 static volatile float g_lastDistCm        = -1.0f;
 
 static bool g_imguiInitialized    = false;
-static bool g_startupPreviewShown = false;
 
 // Set to false once everything is verified working
 static constexpr bool kShowDebugText = true;
@@ -61,6 +60,7 @@ static PendingShot g_pendingShot{};
 // Maps MVS_SHOT_RELEASE_TIMING to label + border tier (0=green, 1=yellow, 2=red)
 static void MapTiming(int timing, const char*& labelOut, int& tierOut) {
     switch (timing) {
+        case 0:  labelOut = "RELEASE";        tierOut = 0; break;
         case 1:  labelOut = "VERY EARLY";     tierOut = 2; break;
         case 2:  labelOut = "SLIGHTLY EARLY"; tierOut = 1; break;
         case 3:  labelOut = "EXCELLENT";      tierOut = 0; break;
@@ -72,13 +72,13 @@ static void MapTiming(int timing, const char*& labelOut, int& tierOut) {
 }
 
 static void MapCoverage(float shotPct, const char*& labelOut, int& tierOut) {
-    if (shotPct >= 0.55f) {
+    if (shotPct >= 0.45f) {
         labelOut = "WIDE OPEN";
         tierOut  = 0;
-    } else if (shotPct >= 0.40f) {
+    } else if (shotPct >= 0.33f) {
         labelOut = "OPEN";
         tierOut  = 0;
-    } else if (shotPct >= 0.28f) {
+    } else if (shotPct >= 0.22f) {
         labelOut = "CONTESTED";
         tierOut  = 1;
     } else {
@@ -100,7 +100,7 @@ static void QueueShot(int timing, float shotPct, float distCm) {
     g_lastPct    = shotPct;
     g_lastDistCm = distCm;
 
-    if (timing == 0) return;
+    // Trigger on all captured shots (including T:0) so we can verify exact timing values
 
     const char* timingLabel   = nullptr;
     const char* coverageLabel = nullptr;
@@ -208,11 +208,6 @@ static EGLBoolean hooked_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
         ImGui::GetIO().DisplaySize = ImVec2(static_cast<float>(w), static_cast<float>(h));
         ImGui_ImplOpenGL3_NewFrame();
         ImGui::NewFrame();
-
-        if (!g_startupPreviewShown) {
-            g_startupPreviewShown = true;
-            ShotFeedback_Show1x3("EXCELLENT", "WIDE OPEN", "26'2\"", 0, 0);
-        }
 
         PendingShot shotCopy{};
         bool showLive = false;
