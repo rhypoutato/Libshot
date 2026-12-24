@@ -108,6 +108,12 @@ inline ImU32 TierBorderColor(int tier, float alpha) {
     }
 }
 
+// Value text: white pulled 35% toward the card's border color.
+inline ImU32 Tint(ImU32 c, float alpha) {
+    auto mix = [c](int shift) { return (255u * 65 + ((c >> shift) & 0xFFu) * 35) / 100; };
+    return WithAlpha(mix(0) | (mix(8) << 8) | (mix(16) << 16), alpha);
+}
+
 inline int InferTimingTier(const std::string& text, bool fallbackGood) {
     if (text.find("EXCELLENT") != std::string::npos || text.find("PERFECT") != std::string::npos)
         return 0;
@@ -172,17 +178,22 @@ inline void DrawCenteredText(ImDrawList* dl, ImFont* font, float fontSize,
 
 } // namespace shot_ui_detail
 
+// Timing constants (easy to tweak anytime!)
+constexpr double kFadeIn   = 0.18;  // smooth ease-out slide/fade in
+constexpr double kHoldTime = 1.80;  // snappy readable duration
+constexpr double kFadeOut  = 0.45;  // smooth ease-in lift/fade out
+constexpr double kTotal    = kFadeIn + kHoldTime + kFadeOut;
+
+// ImGui time only advances on NewFrame, so it freezes past kTotal while drawing is skipped.
+inline bool ShotFeedback_IsVisible() {
+    return g_shot.start > 0.0 && ImGui::GetTime() - g_shot.start <= kTotal;
+}
+
 // Silky 1x3 horizontal shot feedback HUD:
 //   [   TIMING   ] [   COVERAGE   ] [   DISTANCE   ]
 //   [ EXCELLENT  ] [  WIDE OPEN   ] [    26'2"     ]
 inline void ShotFeedback_Draw() {
     if (g_shot.start <= 0.0) return;
-
-    // Timing constants (easy to tweak anytime!)
-    constexpr double kFadeIn   = 0.18;  // smooth ease-out slide/fade in
-    constexpr double kHoldTime = 1.80;  // snappy readable duration
-    constexpr double kFadeOut  = 0.45;  // smooth ease-in lift/fade out
-    constexpr double kTotal    = kFadeIn + kHoldTime + kFadeOut;
 
     const double elapsed = ImGui::GetTime() - g_shot.start;
     if (elapsed < 0.0 || elapsed > kTotal) return;
@@ -224,9 +235,9 @@ inline void ShotFeedback_Draw() {
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     ImFont* font   = ImGui::GetFont();
 
-    const float boxW   = 190.0f * scale;
+    const float boxW   = 208.0f * scale;
     const float boxH   = 44.0f * scale;
-    const float gap    = 6.0f * scale;
+    const float gap    = 4.0f * scale;
     const float totalW = boxW * 3.0f + gap * 2.0f;
 
     const float startX = (sw - totalW) * 0.5f;
@@ -254,7 +265,6 @@ inline void ShotFeedback_Draw() {
     const ImU32 bgCol    = shot_ui_detail::WithAlpha(IM_COL32(16, 20, 24, 255), alpha * 0.88f);
     const ImU32 topTint  = shot_ui_detail::WithAlpha(IM_COL32(255, 255, 255, 255), alpha * 0.06f);
     const ImU32 labelCol = shot_ui_detail::WithAlpha(IM_COL32(205, 212, 220, 255), alpha * 0.92f);
-    const ImU32 valueCol = shot_ui_detail::WithAlpha(IM_COL32(255, 255, 255, 255), alpha);
     const ImU32 glowCol  = shot_ui_detail::WithAlpha(IM_COL32(0, 0, 0, 255), alpha * 0.45f);
 
     for (int i = 0; i < 3; ++i) {
@@ -289,6 +299,7 @@ inline void ShotFeedback_Draw() {
         );
 
         shot_ui_detail::DrawCenteredText(dl, font, labelSize, bMin, bMax, bMin.y + boxH * 0.30f, cards[i].label, labelCol);
-        shot_ui_detail::DrawCenteredText(dl, font, valueSize, bMin, bMax, bMin.y + boxH * 0.69f, cards[i].value, valueCol);
+        shot_ui_detail::DrawCenteredText(dl, font, valueSize, bMin, bMax, bMin.y + boxH * 0.69f, cards[i].value,
+                                         shot_ui_detail::Tint(cards[i].border, alpha));
     }
 }

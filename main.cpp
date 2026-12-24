@@ -26,41 +26,43 @@ static const char* kGetShotTimingSym =
     "_Z24MVS_GetShotReleaseTimingPK12AI_NBA_ACTOR";
 static const char* kIsCtrlLocalSym =
     "_Z26Lockstep_IsControllerLocali";
-static const char* kSetShotTimingSym =
-    "_Z24PlayerData_SetShotTimingP10PLAYERDATA15SIG_SHOT_TIMING";
 static const char* kContestingDefenderSym =
     "_Z25MVS_GetContestingDefenderPK12AI_NBA_ACTORf5angle";
 static const char* kScoringAnimTypeSym =
     "_Z22MVS_GetScoringAnimTypePK12AI_NBA_ACTOR";
 static const char* kIsLayupAnimSym = "_Z19MVS_IsLayupAnimType21MVS_SCORING_ANIM_TYPE";
 static const char* kIsDunkAnimSym  = "_Z18MVS_IsDunkAnimType21MVS_SCORING_ANIM_TYPE";
-static const char* kSetShotReleaseSym =
-    "_Z25PlayerData_SetShotReleaseP10PLAYERDATA16SIG_SHOT_RELEASE";
+static const char* kFreeThrowReleaseSym = "_Z23FreeThrow_HandleRelease5_bool";
+static const char* kShotIndicatorSym =
+    "_Z35ShotIndicator_OnShotCommandReleasedP9AI_PLAYER23MVS_SHOT_RELEASE_TIMINGf";
+static const char* kFreeThrowIsAiSym = "_Z22FreeThrow_IsAiShootingv";
 
+using FreeThrowRelease_t = void (*)(int forced);
+using ShotIndicator_t    = void (*)(void* player, int timing, float error);
+using FreeThrowIsAi_t    = int  (*)();
 using ShotReleased_t     = void (*)(const void* actor, float shotPct, float distCm, int timing, uint32_t crc);
 using GetShotTiming_t    = int  (*)(const void* actor);
 using IsCtrlLocal_t      = int  (*)(int controllerId);
-using SetShotTiming_t    = void (*)(void* playerData, int timingEnum);
 // Nearest opponent within maxDistCm inside +/-halfAngle (0x10000 = 360 deg), or null.
 using ContestingDefender_t = const void* (*)(const void* actor, float maxDistCm, int halfAngle);
 using ScoringAnimType_t    = int  (*)(const void* actor);
 using IsAnimType_t         = bool (*)(int animType);
-using SetShotRelease_t   = void (*)(void* playerData, int releaseEnum);
 
 static ShotReleased_t     g_origShotReleased     = nullptr;
 static GetShotTiming_t    g_fnGetShotTiming      = nullptr;
 static IsCtrlLocal_t      g_fnIsCtrlLocal        = nullptr;
-static SetShotTiming_t    g_origSetShotTiming    = nullptr;
 static ContestingDefender_t g_fnContestingDefender = nullptr;
 static ScoringAnimType_t    g_fnScoringAnimType    = nullptr;
 static IsAnimType_t         g_fnIsLayupAnim        = nullptr;
 static IsAnimType_t         g_fnIsDunkAnim         = nullptr;
-static SetShotRelease_t   g_origSetShotRelease   = nullptr;
+
+static FreeThrowRelease_t g_origFreeThrowRelease = nullptr;
+static ShotIndicator_t    g_origShotIndicator    = nullptr;
+static FreeThrowIsAi_t    g_fnFreeThrowIsAi      = nullptr;
+static bool g_inFreeThrowRelease = false;
 
 static bool g_imguiInitialized = false;
-
-static volatile int g_lastTimingEnum  = -1;
-static volatile int g_lastReleaseEnum = -1;
+static bool g_swapHooked = false;
 
 struct PendingShot {
     char timing[32];
@@ -109,14 +111,38 @@ static void FormatDistanceFeetInches(float distCm, char* buf, size_t bufSize) {
     std::snprintf(buf, bufSize, "%d'%d\"", feet, inches);
 }
 
-static void hooked_SetShotTiming(void* playerData, int timingEnum) {
-    g_lastTimingEnum = timingEnum;
-    if (g_origSetShotTiming) g_origSetShotTiming(playerData, timingEnum);
+static void PublishShot(const char* timingLabel, const char* coverageLabel, const char* distBuf,
+                        int timingTier, int coverageTier) {
+    pthread_mutex_lock(&g_pendingMutex);
+    std::strncpy(g_pendingShot.timing,   timingLabel,   sizeof(g_pendingShot.timing) - 1);
+    std::strncpy(g_pendingShot.coverage, coverageLabel, sizeof(g_pendingShot.coverage) - 1);
+    std::strncpy(g_pendingShot.distance, distBuf,       sizeof(g_pendingShot.distance) - 1);
+    g_pendingShot.timing[sizeof(g_pendingShot.timing) - 1]     = '\0';
+    g_pendingShot.coverage[sizeof(g_pendingShot.coverage) - 1] = '\0';
+    g_pendingShot.distance[sizeof(g_pendingShot.distance) - 1] = '\0';
+    g_pendingShot.timingTier   = timingTier;
+    g_pendingShot.coverageTier = coverageTier;
+    g_hasPendingShot = true;
+    pthread_mutex_unlock(&g_pendingMutex);
 }
 
-static void hooked_SetShotRelease(void* playerData, int releaseEnum) {
-    g_lastReleaseEnum = releaseEnum;
-    if (g_origSetShotRelease) g_origSetShotRelease(playerData, releaseEnum);
+// A free throw never reaches JumpshotFeedback_ShotReleased. The game reports its release
+// timing to the shot indicator from inside FreeThrow_HandleRelease, so read it there.
+static void hooked_FreeThrowRelease(int forced) {
+    g_inFreeThrowRelease = true;
+    if (g_origFreeThrowRelease) g_origFreeThrowRelease(forced);
+    g_inFreeThrowRelease = false;
+}
+
+static void hooked_ShotIndicator(void* player, int timing, float error) {
+    if (g_inFreeThrowRelease && g_fnFreeThrowIsAi && !g_fnFreeThrowIsAi()) {
+        const char* timingLabel = nullptr;
+        int timingTier = 0;
+        MapTiming(timing, timingLabel, timingTier);
+        LOGI("Free throw: timing=%d (%s) error=%.3f", timing, timingLabel, error);
+        PublishShot(timingLabel, "FREE THROW", "15'0\"", timingTier, 3);
+    }
+    if (g_origShotIndicator) g_origShotIndicator(player, timing, error);
 }
 
 static bool IsLocalUserActor(const void* actor) {
@@ -148,12 +174,6 @@ static void hooked_JumpshotFeedback_ShotReleased(
     if (liveTiming == 0 && g_fnGetShotTiming && actor) {
         liveTiming = g_fnGetShotTiming(actor);
     }
-    if (liveTiming == 0 && g_lastTimingEnum > 0) {
-        liveTiming = g_lastTimingEnum;
-    }
-    if (liveTiming == 0 && g_lastReleaseEnum > 0) {
-        liveTiming = g_lastReleaseEnum;
-    }
 
     const char* timingLabel   = nullptr;
     const char* coverageLabel = nullptr;
@@ -179,17 +199,7 @@ static void hooked_JumpshotFeedback_ShotReleased(
     LOGI("Shot: argT=%d liveT=%d (%s) pct=%.3f dist=%.1fcm (%s) cover=%s crc=0x%08x",
          timing, liveTiming, timingLabel, shotPct, distCm, distBuf, coverageLabel, crc);
 
-    pthread_mutex_lock(&g_pendingMutex);
-    std::strncpy(g_pendingShot.timing,   timingLabel,   sizeof(g_pendingShot.timing) - 1);
-    std::strncpy(g_pendingShot.coverage, coverageLabel, sizeof(g_pendingShot.coverage) - 1);
-    std::strncpy(g_pendingShot.distance, distBuf,       sizeof(g_pendingShot.distance) - 1);
-    g_pendingShot.timing[sizeof(g_pendingShot.timing) - 1]     = '\0';
-    g_pendingShot.coverage[sizeof(g_pendingShot.coverage) - 1] = '\0';
-    g_pendingShot.distance[sizeof(g_pendingShot.distance) - 1] = '\0';
-    g_pendingShot.timingTier   = timingTier;
-    g_pendingShot.coverageTier = coverageTier;
-    g_hasPendingShot = true;
-    pthread_mutex_unlock(&g_pendingMutex);
+    PublishShot(timingLabel, coverageLabel, distBuf, timingTier, coverageTier);
 
     if (g_origShotReleased) {
         g_origShotReleased(actor, shotPct, distCm, timing, crc);
@@ -229,6 +239,20 @@ static void InitImGui(int width, int height) {
 }
 
 static EGLBoolean hooked_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
+    PendingShot shotCopy{};
+    bool showLive = false;
+    pthread_mutex_lock(&g_pendingMutex);
+    if (g_hasPendingShot) {
+        shotCopy = g_pendingShot;
+        g_hasPendingShot = false;
+        showLive = true;
+    }
+    pthread_mutex_unlock(&g_pendingMutex);
+
+    // Hidden panel: hand the frame straight back to the game.
+    if (!showLive && !(g_imguiInitialized && ShotFeedback_IsVisible()))
+        return eglSwapBuffers(dpy, surface);
+
     EGLint w = 0, h = 0;
     eglQuerySurface(dpy, surface, EGL_WIDTH, &w);
     eglQuerySurface(dpy, surface, EGL_HEIGHT, &h);
@@ -239,16 +263,6 @@ static EGLBoolean hooked_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
         ImGui::GetIO().DisplaySize = ImVec2(static_cast<float>(w), static_cast<float>(h));
         ImGui_ImplOpenGL3_NewFrame();
         ImGui::NewFrame();
-
-        PendingShot shotCopy{};
-        bool showLive = false;
-        pthread_mutex_lock(&g_pendingMutex);
-        if (g_hasPendingShot) {
-            shotCopy = g_pendingShot;
-            g_hasPendingShot = false;
-            showLive = true;
-        }
-        pthread_mutex_unlock(&g_pendingMutex);
 
         if (showLive) {
             ShotFeedback_Show1x3(
@@ -269,7 +283,7 @@ static EGLBoolean hooked_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
     return eglSwapBuffers(dpy, surface);
 }
 
-static bool PatchGotSlot(void** slot, void* newFn, void** origOut, uintptr_t page) {
+static bool PatchGotSlot(void** slot, void* newFn, void** origOut, uintptr_t page, bool readOnly) {
     if (*slot == newFn) return false;
     void* start = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(slot) & ~(page - 1));
     if (mprotect(start, page, PROT_READ | PROT_WRITE) != 0) return false;
@@ -277,6 +291,7 @@ static bool PatchGotSlot(void** slot, void* newFn, void** origOut, uintptr_t pag
         *origOut = *slot;
     }
     __atomic_store_n(slot, newFn, __ATOMIC_SEQ_CST);
+    if (readOnly) mprotect(start, page, PROT_READ);
     return true;
 }
 
@@ -286,7 +301,7 @@ static int PatchLibrary(dl_phdr_info* info, size_t, void* self) {
         std::strncmp(info->dlpi_name, "/data/", 6) != 0) return 0;
 
     // Resolve MVS_GetShotReleaseTiming once from the game library
-    if (!g_fnGetShotTiming || !g_fnIsCtrlLocal || !g_fnContestingDefender) {
+    if (!g_fnGetShotTiming || !g_fnIsCtrlLocal || !g_fnContestingDefender || !g_fnFreeThrowIsAi) {
         void* h = dlopen(info->dlpi_name, RTLD_NOLOAD);
         if (h) {
             if (!g_fnGetShotTiming) {
@@ -310,14 +325,22 @@ static int PatchLibrary(dl_phdr_info* info, size_t, void* self) {
             resolve(g_fnScoringAnimType, kScoringAnimTypeSym);
             resolve(g_fnIsLayupAnim, kIsLayupAnimSym);
             resolve(g_fnIsDunkAnim, kIsDunkAnimSym);
+            resolve(g_fnFreeThrowIsAi, kFreeThrowIsAiSym);
             dlclose(h);
         }
     }
 
     const ElfW(Dyn)* dyn = nullptr;
-    for (int i = 0; i < info->dlpi_phnum; ++i)
-        if (info->dlpi_phdr[i].p_type == PT_DYNAMIC)
-            dyn = reinterpret_cast<const ElfW(Dyn)*>(base + info->dlpi_phdr[i].p_vaddr);
+    uintptr_t relroStart = 0, relroEnd = 0;
+    for (int i = 0; i < info->dlpi_phnum; ++i) {
+        const auto& ph = info->dlpi_phdr[i];
+        if (ph.p_type == PT_DYNAMIC)
+            dyn = reinterpret_cast<const ElfW(Dyn)*>(base + ph.p_vaddr);
+        if (ph.p_type == PT_GNU_RELRO) {
+            relroStart = base + ph.p_vaddr;
+            relroEnd = relroStart + ph.p_memsz;
+        }
+    }
     if (!dyn) return 0;
 
     const char* strtab = nullptr;
@@ -336,27 +359,38 @@ static int PatchLibrary(dl_phdr_info* info, size_t, void* self) {
     for (size_t i = 0; i < pltSize / sizeof(ElfW(Rela)); ++i) {
         const char* name = strtab + symtab[ELF64_R_SYM(plt[i].r_info)].st_name;
         void** slot = reinterpret_cast<void**>(base + plt[i].r_offset);
+        const uintptr_t at = reinterpret_cast<uintptr_t>(slot);
+        const bool ro = at >= (relroStart & ~(page - 1)) && at < ((relroEnd + page - 1) & ~(page - 1));
 
         if (std::strcmp(name, "eglSwapBuffers") == 0) {
-            PatchGotSlot(slot, reinterpret_cast<void*>(&hooked_eglSwapBuffers), nullptr, page);
+            PatchGotSlot(slot, reinterpret_cast<void*>(&hooked_eglSwapBuffers), nullptr, page, ro);
+            g_swapHooked = true;
         } else if (std::strcmp(name, kShotReleasedSym) == 0) {
             PatchGotSlot(slot, reinterpret_cast<void*>(&hooked_JumpshotFeedback_ShotReleased),
-                         reinterpret_cast<void**>(&g_origShotReleased), page);
-        } else if (std::strcmp(name, kSetShotTimingSym) == 0) {
-            PatchGotSlot(slot, reinterpret_cast<void*>(&hooked_SetShotTiming),
-                         reinterpret_cast<void**>(&g_origSetShotTiming), page);
-        } else if (std::strcmp(name, kSetShotReleaseSym) == 0) {
-            PatchGotSlot(slot, reinterpret_cast<void*>(&hooked_SetShotRelease),
-                         reinterpret_cast<void**>(&g_origSetShotRelease), page);
+                         reinterpret_cast<void**>(&g_origShotReleased), page, ro);
+        } else if (std::strcmp(name, kFreeThrowReleaseSym) == 0) {
+            PatchGotSlot(slot, reinterpret_cast<void*>(&hooked_FreeThrowRelease),
+                         reinterpret_cast<void**>(&g_origFreeThrowRelease), page, ro);
+        } else if (std::strcmp(name, kShotIndicatorSym) == 0) {
+            PatchGotSlot(slot, reinterpret_cast<void*>(&hooked_ShotIndicator),
+                         reinterpret_cast<void**>(&g_origShotIndicator), page, ro);
         }
     }
     return 0;
 }
 
+static bool AllHooked() {
+    return g_swapHooked && g_origShotReleased && g_origFreeThrowRelease && g_origShotIndicator &&
+           g_fnGetShotTiming && g_fnIsCtrlLocal && g_fnContestingDefender && g_fnScoringAnimType &&
+           g_fnIsLayupAnim && g_fnIsDunkAnim && g_fnFreeThrowIsAi;
+}
+
 static void* HookThread(void*) {
     Dl_info me{};
     if (!dladdr(reinterpret_cast<void*>(&HookThread), &me)) return nullptr;
-    for (int i = 0; i < 120; ++i) {
+    // A few extra passes after success catch libraries that load just behind the game's.
+    for (int i = 0, extra = 10; i < 120 && extra > 0; ++i) {
+        if (AllHooked()) --extra;
         dl_iterate_phdr(PatchLibrary, me.dli_fbase);
         sleep(1);
     }
