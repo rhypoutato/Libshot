@@ -7,6 +7,7 @@
 #include <dlfcn.h>
 #include <link.h>
 #include <pthread.h>
+#include <type_traits>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -27,8 +28,12 @@ static const char* kIsCtrlLocalSym =
     "_Z26Lockstep_IsControllerLocali";
 static const char* kSetShotTimingSym =
     "_Z24PlayerData_SetShotTimingP10PLAYERDATA15SIG_SHOT_TIMING";
-static const char* kSetShotContestedSym =
-    "_Z27PlayerData_SetShotContestedP10PLAYERDATA18SIG_SHOT_CONTESTED";
+static const char* kContestingDefenderSym =
+    "_Z25MVS_GetContestingDefenderPK12AI_NBA_ACTORf5angle";
+static const char* kScoringAnimTypeSym =
+    "_Z22MVS_GetScoringAnimTypePK12AI_NBA_ACTOR";
+static const char* kIsLayupAnimSym = "_Z19MVS_IsLayupAnimType21MVS_SCORING_ANIM_TYPE";
+static const char* kIsDunkAnimSym  = "_Z18MVS_IsDunkAnimType21MVS_SCORING_ANIM_TYPE";
 static const char* kSetShotReleaseSym =
     "_Z25PlayerData_SetShotReleaseP10PLAYERDATA16SIG_SHOT_RELEASE";
 
@@ -36,20 +41,25 @@ using ShotReleased_t     = void (*)(const void* actor, float shotPct, float dist
 using GetShotTiming_t    = int  (*)(const void* actor);
 using IsCtrlLocal_t      = int  (*)(int controllerId);
 using SetShotTiming_t    = void (*)(void* playerData, int timingEnum);
-using SetShotContested_t = void (*)(void* playerData, int contestEnum);
+// Nearest opponent within maxDistCm inside +/-halfAngle (0x10000 = 360 deg), or null.
+using ContestingDefender_t = const void* (*)(const void* actor, float maxDistCm, int halfAngle);
+using ScoringAnimType_t    = int  (*)(const void* actor);
+using IsAnimType_t         = bool (*)(int animType);
 using SetShotRelease_t   = void (*)(void* playerData, int releaseEnum);
 
 static ShotReleased_t     g_origShotReleased     = nullptr;
 static GetShotTiming_t    g_fnGetShotTiming      = nullptr;
 static IsCtrlLocal_t      g_fnIsCtrlLocal        = nullptr;
 static SetShotTiming_t    g_origSetShotTiming    = nullptr;
-static SetShotContested_t g_origSetShotContested = nullptr;
+static ContestingDefender_t g_fnContestingDefender = nullptr;
+static ScoringAnimType_t    g_fnScoringAnimType    = nullptr;
+static IsAnimType_t         g_fnIsLayupAnim        = nullptr;
+static IsAnimType_t         g_fnIsDunkAnim         = nullptr;
 static SetShotRelease_t   g_origSetShotRelease   = nullptr;
 
 static bool g_imguiInitialized = false;
 
 static volatile int g_lastTimingEnum  = -1;
-static volatile int g_lastContestEnum = -1;
 static volatile int g_lastReleaseEnum = -1;
 
 struct PendingShot {
@@ -80,49 +90,15 @@ static void MapTiming(int timing, const char*& labelOut, int& tierOut) {
     }
 }
 
-static void MapCoverageFromEnum(int contestEnum, const char*& labelOut, int& tierOut) {
-    switch (contestEnum) {
-        case 0:  labelOut = "WIDE OPEN";         tierOut = 0; break;
-        case 1:  labelOut = "OPEN";              tierOut = 0; break;
-        case 2:  labelOut = "CONTESTED";         tierOut = 1; break;
-        case 3:  labelOut = "HEAVILY CONTESTED"; tierOut = 2; break;
-        default: labelOut = "OPEN";              tierOut = 0; break;
-    }
-}
-
-// Accurate distance-aware coverage estimate using the game's actual 13-pair grade table:
-//   at  6 ft (182.88 cm): low=0.10 .. high=0.95
-//   at 22 ft (670.56 cm): low=0.08 .. high=0.47
-// For deep shots (> 22 ft, including half-court heaves), we lower the expected open baseline
-// smoothly so a wide-open heave is NOT falsely labeled HEAVILY CONTESTED.
-static void MapCoverageFromGradeTable(float shotPct, float distCm, const char*& labelOut, int& tierOut) {
-    float t = (distCm - 182.88f) / 487.68f;
-    if (t < 0.0f) t = 0.0f;
-
-    float expectedOpen;
-    if (t <= 1.0f) {
-        expectedOpen = 0.90f - 0.43f * t;           // 0.90 at 6 ft -> 0.47 at 22 ft
-    } else {
-        // Beyond 22 ft, open make % decays steeply (e.g. ~0.35 at 26 ft, ~0.08 at 45 ft)
-        float extraFt = (distCm / 30.48f) - 22.0f;
-        expectedOpen = 0.47f - extraFt * 0.017f;
-        if (expectedOpen < 0.06f) expectedOpen = 0.06f;
-    }
-
-    float ratio = shotPct / expectedOpen;
-    if (ratio >= 0.80f) {
-        labelOut = "WIDE OPEN";
-        tierOut  = 0;
-    } else if (ratio >= 0.58f) {
-        labelOut = "OPEN";
-        tierOut  = 0;
-    } else if (ratio >= 0.36f) {
-        labelOut = "CONTESTED";
-        tierOut  = 1;
-    } else {
-        labelOut = "HEAVILY CONTESTED";
-        tierOut  = 2;
-    }
+// Coverage = how close the nearest defender in front of the shooter is, asked from the game.
+// Tune the distances (cm) here if a label feels too strict or too loose.
+static void MapCoverage(const void* actor, const char*& labelOut, int& tierOut) {
+    if (!g_fnContestingDefender) { labelOut = "--"; tierOut = 3; return; }
+    const int front = 0x4000;  // +/-90 deg
+    if (g_fnContestingDefender(actor, 100.0f, front))      { labelOut = "HEAVILY CONTESTED"; tierOut = 2; }
+    else if (g_fnContestingDefender(actor, 160.0f, front)) { labelOut = "CONTESTED";         tierOut = 1; }
+    else if (g_fnContestingDefender(actor, 230.0f, front)) { labelOut = "OPEN";              tierOut = 0; }
+    else                                                   { labelOut = "WIDE OPEN";         tierOut = 0; }
 }
 
 static void FormatDistanceFeetInches(float distCm, char* buf, size_t bufSize) {
@@ -136,11 +112,6 @@ static void FormatDistanceFeetInches(float distCm, char* buf, size_t bufSize) {
 static void hooked_SetShotTiming(void* playerData, int timingEnum) {
     g_lastTimingEnum = timingEnum;
     if (g_origSetShotTiming) g_origSetShotTiming(playerData, timingEnum);
-}
-
-static void hooked_SetShotContested(void* playerData, int contestEnum) {
-    g_lastContestEnum = contestEnum;
-    if (g_origSetShotContested) g_origSetShotContested(playerData, contestEnum);
 }
 
 static void hooked_SetShotRelease(void* playerData, int releaseEnum) {
@@ -191,17 +162,22 @@ static void hooked_JumpshotFeedback_ShotReleased(
 
     MapTiming(liveTiming, timingLabel, timingTier);
 
-    if (g_lastContestEnum >= 0) {
-        MapCoverageFromEnum(g_lastContestEnum, coverageLabel, coverageTier);
-    } else {
-        MapCoverageFromGradeTable(shotPct, distCm, coverageLabel, coverageTier);
+    // Layups and dunks have no shot meter, so there is no release to grade.
+    if (g_fnScoringAnimType && g_fnIsLayupAnim && g_fnIsDunkAnim) {
+        const int anim = g_fnScoringAnimType(actor);
+        if (g_fnIsLayupAnim(anim) || g_fnIsDunkAnim(anim)) {
+            timingLabel = "NONE";
+            timingTier  = 3;
+        }
     }
+
+    MapCoverage(actor, coverageLabel, coverageTier);
 
     char distBuf[24];
     FormatDistanceFeetInches(distCm, distBuf, sizeof(distBuf));
 
-    LOGI("Shot: argT=%d liveT=%d (%s) pct=%.3f dist=%.1fcm (%s) lastC=%d crc=0x%08x",
-         timing, liveTiming, timingLabel, shotPct, distCm, distBuf, g_lastContestEnum, crc);
+    LOGI("Shot: argT=%d liveT=%d (%s) pct=%.3f dist=%.1fcm (%s) cover=%s crc=0x%08x",
+         timing, liveTiming, timingLabel, shotPct, distCm, distBuf, coverageLabel, crc);
 
     pthread_mutex_lock(&g_pendingMutex);
     std::strncpy(g_pendingShot.timing,   timingLabel,   sizeof(g_pendingShot.timing) - 1);
@@ -310,7 +286,7 @@ static int PatchLibrary(dl_phdr_info* info, size_t, void* self) {
         std::strncmp(info->dlpi_name, "/data/", 6) != 0) return 0;
 
     // Resolve MVS_GetShotReleaseTiming once from the game library
-    if (!g_fnGetShotTiming || !g_fnIsCtrlLocal) {
+    if (!g_fnGetShotTiming || !g_fnIsCtrlLocal || !g_fnContestingDefender) {
         void* h = dlopen(info->dlpi_name, RTLD_NOLOAD);
         if (h) {
             if (!g_fnGetShotTiming) {
@@ -327,6 +303,13 @@ static int PatchLibrary(dl_phdr_info* info, size_t, void* self) {
                     LOGI("resolved Lockstep_IsControllerLocal in %s", info->dlpi_name);
                 }
             }
+            auto resolve = [h](auto& fn, const char* sym) {
+                if (!fn) fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(dlsym(h, sym));
+            };
+            resolve(g_fnContestingDefender, kContestingDefenderSym);
+            resolve(g_fnScoringAnimType, kScoringAnimTypeSym);
+            resolve(g_fnIsLayupAnim, kIsLayupAnimSym);
+            resolve(g_fnIsDunkAnim, kIsDunkAnimSym);
             dlclose(h);
         }
     }
@@ -362,9 +345,6 @@ static int PatchLibrary(dl_phdr_info* info, size_t, void* self) {
         } else if (std::strcmp(name, kSetShotTimingSym) == 0) {
             PatchGotSlot(slot, reinterpret_cast<void*>(&hooked_SetShotTiming),
                          reinterpret_cast<void**>(&g_origSetShotTiming), page);
-        } else if (std::strcmp(name, kSetShotContestedSym) == 0) {
-            PatchGotSlot(slot, reinterpret_cast<void*>(&hooked_SetShotContested),
-                         reinterpret_cast<void**>(&g_origSetShotContested), page);
         } else if (std::strcmp(name, kSetShotReleaseSym) == 0) {
             PatchGotSlot(slot, reinterpret_cast<void*>(&hooked_SetShotRelease),
                          reinterpret_cast<void**>(&g_origSetShotRelease), page);

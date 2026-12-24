@@ -103,6 +103,7 @@ inline ImU32 TierBorderColor(int tier, float alpha) {
     switch (tier) {
         case 0:  return WithAlpha(IM_COL32(0, 230, 118, 255), alpha);  // #00E676 Emerald Green
         case 1:  return WithAlpha(IM_COL32(250, 215, 60, 255), alpha); // #FAD73C Amber Yellow
+        case 3:  return WithAlpha(IM_COL32(138, 118, 158, 255), alpha); // gray: nothing to grade
         default: return WithAlpha(IM_COL32(235, 64, 64, 255), alpha);  // #EB4040 Crimson Red
     }
 }
